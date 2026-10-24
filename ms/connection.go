@@ -1346,6 +1346,12 @@ loop:
 				return false, err
 			}
 		}
+		// Send the packets the rows so far fill, so the load streams
+		// rather than being held in memory whole until its end.
+		_, err = w.Write(ctx, nil)
+		if err != nil {
+			return false, err
+		}
 	}
 	complete = true
 	w.WriteByte(byte(tokenDone))

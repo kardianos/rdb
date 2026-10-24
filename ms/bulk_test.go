@@ -3,6 +3,7 @@ package ms
 import (
 	"context"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -170,5 +171,135 @@ drop table if exists %[1]s;
 				t.Fatalf("expected %d rows, got %d rows", item.RowMax, ct)
 			}
 		})
+	}
+}
+
+// TestBulkCancelBetweenPackets cancels a bulk load while its rows are being
+// made, after some packets went out. The writer ends the request with a
+// packet that has the IGNORE bit set, which the server answers with
+// DONE_ERROR and no attention acknowledgment: read, the connection is in
+// step, and no row was loaded.
+func TestBulkCancelBetweenPackets(t *testing.T) {
+	checkSkip(t)
+	tds := openRaw(t)
+	bg := context.Background()
+	exec := func(sql string) error {
+		return tds.Query(bg, &rdb.Command{SQL: sql}, nil, nil, nil)
+	}
+	if err := exec(`
+drop table if exists rdb_bulk_cancel;
+create table rdb_bulk_cancel (k bigint not null, v nvarchar(100) not null);
+`); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	rows := 0
+	err := tds.Query(ctx, &rdb.Command{Bulk: &Bulk{
+		TableName: "rdb_bulk_cancel",
+		Columns:   []rdb.Param{{Name: "k", Type: rdb.Integer}, {Name: "v", Type: rdb.Text, Length: 100}},
+		Row: func(row []rdb.Param) error {
+			if rows == 2000 {
+				cancel()
+				// The cancel watcher finds the request between packets and
+				// leaves it to the writer.
+				time.Sleep(100 * time.Millisecond)
+			}
+			row[0].Value = int64(rows)
+			row[1].Value = "cancelled"
+			rows++
+			return nil
+		},
+	}}, nil, nil, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("bulk load: %v, want context.Canceled", err)
+	}
+	if err := tds.NextQuery(bg); err != nil {
+		t.Fatalf("reading the answer to the ignored request: %v", err)
+	}
+	if tds.attnOwed.Load() {
+		t.Error("an attention was sent for a request ended with IGNORE")
+	}
+	if err := exec(`if exists (select * from rdb_bulk_cancel) throw 50000, 'rows of the ignored load are in the table', 1;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`drop table rdb_bulk_cancel;`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestBulkCancelBlockedWrite cancels a bulk load whose writes wait on a
+// server that has stopped reading: another session holds the table locked.
+// The cancel watcher cuts the packet being written, and the load returns
+// the context's error at once. rdb v1.4.1 dropped the packet's bytes there
+// instead, and over TLS every packet after.
+func TestBulkCancelBlockedWrite(t *testing.T) {
+	checkSkip(t)
+	if testing.Short() {
+		t.Skip("short: waits on a lock")
+	}
+	bg := context.Background()
+	holder := openRaw(t)
+	loader := openRaw(t)
+	exec := func(sql string) error {
+		return holder.Query(bg, &rdb.Command{SQL: sql}, nil, nil, nil)
+	}
+	if err := exec(`
+drop table if exists rdb_bulk_blocked;
+create table rdb_bulk_blocked (k bigint not null, v varchar(1000) not null);
+`); err != nil {
+		t.Fatal(err)
+	}
+	if err := holder.Begin(bg, rdb.LevelDefault); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`declare @n int; select @n = count(*) from rdb_bulk_blocked with (tablockx, holdlock);`); err != nil {
+		t.Fatal(err)
+	}
+
+	const wait = 2 * time.Second
+	ctx, cancel := context.WithTimeout(bg, wait)
+	defer cancel()
+	value := strings.Repeat("x", 1000)
+	rows := 0
+	start := time.Now()
+	err := loader.Query(ctx, &rdb.Command{Bulk: &Bulk{
+		TableName: "rdb_bulk_blocked",
+		Columns:   []rdb.Param{{Name: "k", Type: rdb.Integer}, {Name: "v", Type: rdb.TypeAnsiVarChar, Length: 1000}},
+		TabLock:   true,
+		Row: func(row []rdb.Param) error {
+			if rows >= 1_000_000 {
+				return io.EOF
+			}
+			row[0].Value = int64(rows)
+			row[1].Value = value
+			rows++
+			return nil
+		},
+	}}, nil, nil, nil)
+	took := time.Since(start)
+	t.Logf("%d rows made in %v: %v", rows, took, err)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("bulk load: %v, want context.DeadlineExceeded", err)
+	}
+	if took > wait+time.Second {
+		t.Errorf("bulk load returned %v after its context ended", took-wait)
+	}
+	loader.pw.mu.Lock()
+	cut := loader.pw.cut
+	loader.pw.mu.Unlock()
+	if !cut {
+		t.Error("the load was not blocked in a write when its context ended")
+	}
+	// Close it, as the pool does a connection a query failed on so: until
+	// then its session waits on the table.
+	loader.Close()
+
+	if err := holder.Rollback(""); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`drop table rdb_bulk_blocked;`); err != nil {
+		t.Fatal(err)
 	}
 }
