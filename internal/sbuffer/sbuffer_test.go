@@ -379,3 +379,26 @@ func TestNextDeadlineExceededRetry(t *testing.T) {
 		t.Errorf("expected 4 read attempts, got %d", reader.readCount)
 	}
 }
+
+func TestGrowKeepsUnusedData(t *testing.T) {
+	data := []byte("0123456789abcdefghij")
+	reader := &mockReader{data: data, eofAfter: -1, errAfter: -1}
+	buf := NewBuffer(reader, 8)
+
+	ctx := context.Background()
+	out, err := buf.Next(ctx, 6)
+	if err != nil || string(out) != "012345" {
+		t.Fatalf("Next: %q, %v", out, err)
+	}
+	buf.Used(4)
+	buf.Grow(4) // Smaller than the buffer: nothing changes.
+	buf.Grow(32)
+
+	out, err = buf.Next(ctx, 16)
+	if err != nil {
+		t.Fatalf("Next after Grow: %v", err)
+	}
+	if string(out) != "456789abcdefghij" {
+		t.Errorf("Next after Grow: %q, want the unused data and what followed", out)
+	}
+}

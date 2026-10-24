@@ -61,6 +61,9 @@ type Connection struct {
 	ProductVersion  *semver.Version
 	ProtocolVersion *semver.Version
 	Encrypted       bool
+	// PacketSize is the packet size the server granted at login, which
+	// packets are framed and read at.
+	PacketSize int
 
 	mr     *MessageReader
 	val    rdb.DriverValuer
@@ -115,11 +118,25 @@ func NewConnection(c net.Conn, defaultResetTimeout, RollbackTimeout time.Duratio
 	return tds
 }
 
-// setTransport reads and writes packets on c from here on.
+// setTransport reads and writes packets on c from here on, at the default
+// packet size until the login grants another.
 func (tds *Connection) setTransport(c net.Conn) {
 	tds.pw = NewPacketWriter(c)
 	tds.pw.cancelTimeout = tds.rollbackTimeout
 	tds.pr = NewPacketReader(c)
+	tds.PacketSize = defaultPacketSize
+}
+
+// setPacketSize frames and reads packets at the size the server granted in
+// the login response (zero if it sent none, which keeps the default). Both
+// sides use it from the message after the login response (MS-TDS 2.2.7.9).
+func (tds *Connection) setPacketSize(size int) {
+	if size == 0 {
+		return
+	}
+	tds.PacketSize = size
+	tds.pw.setPacketSize(size)
+	tds.pr.setPacketSize(size)
 }
 
 // setupUTF8 configures UTF-8 state based on the server's login response.
@@ -233,6 +250,7 @@ func (tds *Connection) Open(ctx context.Context, config *rdb.Config) (*ServerInf
 	if err != nil {
 		return nil, err
 	}
+	tds.setPacketSize(si.PacketSize)
 	tds.ProductVersion = &semver.Version{
 		Major:   uint16(si.MajorVersion),
 		Minor:   uint16(si.MinorVersion),
@@ -319,6 +337,7 @@ func (tds *Connection) OpenTDS8(ctx context.Context, config *rdb.Config) (*Serve
 	if err != nil {
 		return nil, err
 	}
+	tds.setPacketSize(si.PacketSize)
 	tds.ProductVersion = &semver.Version{
 		Major:   uint16(si.MajorVersion),
 		Minor:   uint16(si.MinorVersion),

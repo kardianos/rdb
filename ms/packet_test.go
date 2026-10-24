@@ -9,12 +9,17 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/kardianos/rdb"
+	"github.com/kardianos/rdb/internal/uconv"
 	"github.com/kardianos/rdb/ms/internal/testcert"
 )
 
@@ -349,5 +354,173 @@ func TestPacketWriterAttention(t *testing.T) {
 	attn := packets[len(packets)-1]
 	if len(packets) != 2 || attn.Type != packetAttention || attn.Status != statusEOM || attn.Length != packetHeaderSize {
 		t.Errorf("packets: %+v, want the request and an attention", packets)
+	}
+}
+
+// TestPacketWriterPacketSize frames a message at a negotiated packet size:
+// every packet but the last is the packet size (MS-TDS 2.2.3.1.3).
+func TestPacketWriterPacketSize(t *testing.T) {
+	for _, size := range []int{minPacketSize, 8000, 32576, maxPacketSize} {
+		sink := &bytes.Buffer{}
+		pw := NewPacketWriter(&deadlineNop{w: sink})
+		pw.setPacketSize(size)
+		data := testPayload(3*size + 17)
+		if err := writeMessage(context.Background(), pw, packetBulkLoad, data); err != nil {
+			t.Fatal(err)
+		}
+		packets := splitPackets(t, sink.Bytes())
+		if len(packets) != 4 {
+			t.Errorf("size %d: %d packets, want 4", size, len(packets))
+		}
+		checkMessage(t, packets, packetBulkLoad, size, data)
+	}
+}
+
+// TestPacketReaderPacketSize reads packets up to the negotiated size, and
+// fails a packet longer than it or shorter than its header with an error
+// rather than a panic.
+func TestPacketReaderPacketSize(t *testing.T) {
+	read := func(size int, packet []byte) ([]byte, error) {
+		pr := NewPacketReader(&deadlineNop{r: bytes.NewReader(packet)})
+		if size != 0 {
+			pr.setPacketSize(size)
+		}
+		return pr.BeginMessage(context.Background(), packetTabularResult).Next(context.Background())
+	}
+
+	body := testPayload(32576 - packetHeaderSize)
+	packet := buildTDSPacket(packetTabularResult, body)
+	if _, err := read(0, packet); err == nil || !strings.Contains(err.Error(), "packet length") {
+		t.Errorf("packet of 32576 at the default size: %v, want a packet length error", err)
+	}
+	got, err := read(32576, packet)
+	if err != io.EOF || !bytes.Equal(got, body) {
+		t.Errorf("packet of 32576 at that size: %d bytes, %v", len(got), err)
+	}
+	got, err = read(0, buildTDSPacket(packetTabularResult, body[:defaultPacketBody]))
+	if err != io.EOF || len(got) != defaultPacketBody {
+		t.Errorf("packet of the default size: %d bytes, %v", len(got), err)
+	}
+
+	short := buildTDSPacket(packetTabularResult, nil)
+	binary.BigEndian.PutUint16(short[2:], 4)
+	if _, err := read(0, short); err == nil {
+		t.Error("packet of length 4: no error")
+	}
+}
+
+// loginResponse is a login response: a LOGINACK, as SQL Server 2025 sends
+// it, an ENVCHANGE of the packet size from 4096 to granted, and a DONE.
+func loginResponse(t *testing.T, granted string) []byte {
+	t.Helper()
+	loginAck, err := hex.DecodeString("ad36000174000004164d006900630072006f0073006f00660074002000530051004c0020005300650072007600650072000000000011001397")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bVarChar := func(s string) []byte {
+		u := uconv.Encode.FromString(s)
+		return append([]byte{byte(len(u) / 2)}, u...)
+	}
+	env := append([]byte{envPacketSize}, bVarChar(granted)...)
+	env = append(env, bVarChar("4096")...)
+	b := append(loginAck, byte(tokenEnvChange), byte(len(env)), byte(len(env)>>8))
+	b = append(b, env...)
+	b = append(b, byte(tokenDone))
+	return append(b, make([]byte, 12)...)
+}
+
+func TestLoginAckPacketSize(t *testing.T) {
+	ack := func(granted string) (*ServerInfo, error) {
+		packet := buildTDSPacket(packetTabularResult, loginResponse(t, granted))
+		return NewPacketReader(&deadlineNop{r: bytes.NewReader(packet)}).LoginAck(context.Background())
+	}
+	si, err := ack("32576")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if si.PacketSize != 32576 || si.ProgramName != "Microsoft SQL Server" {
+		t.Errorf("packet size %d, program %q", si.PacketSize, si.ProgramName)
+	}
+	for _, bad := range []string{"", "abc", "511", "32768"} {
+		if _, err := ack(bad); err == nil {
+			t.Errorf("granted %q: no error", bad)
+		}
+	}
+}
+
+func TestAskPacketSize(t *testing.T) {
+	for _, c := range []struct {
+		config, ask int
+		ok          bool
+	}{
+		{0, defaultPacketSize, true},
+		{512, 512, true},
+		{32767, 32767, true},
+		{511, 0, false},
+		{32768, 0, false},
+		{-1, 0, false},
+	} {
+		ask, err := askPacketSize(&rdb.Config{PacketSize: c.config})
+		if ask != c.ask || (err == nil) != c.ok {
+			t.Errorf("PacketSize %d: asks %d, %v", c.config, ask, err)
+		}
+	}
+}
+
+// TestPacketSizeNegotiated logs in asking for each packet size, and checks
+// the connection frames and reads at the size the server granted: the
+// server's own figure for the session, and a value of many packets sent and
+// read back. The server closes a connection whose packets are not framed at
+// the granted size.
+func TestPacketSizeNegotiated(t *testing.T) {
+	checkSkip(t)
+	ctx := context.Background()
+	text := strings.Repeat("packet size ", 20_000)
+
+	for _, ask := range []int{0, minPacketSize, 8192, maxPacketSize} {
+		t.Run(strconv.Itoa(ask), func(t *testing.T) {
+			c := *config
+			c.PacketSize = ask
+			dc, err := (&Driver{}).Open(ctx, &c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			granted := dc.(*Connection).PacketSize
+			dc.Close()
+			if granted < minPacketSize || granted > max(ask, defaultPacketSize) {
+				t.Fatalf("asked %d, granted %d", ask, granted)
+			}
+
+			pool, err := rdb.Open(&c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pool.Close()
+			res, err := pool.Query(ctx, &rdb.Command{
+				SQL: `
+set textsize 2147483647;
+select
+	size = (select net_packet_size from sys.dm_exec_connections where session_id = @@spid),
+	echo = @text;`,
+				Arity: rdb.OneMust,
+			}, rdb.Param{Name: "text", Type: rdb.Text, Value: text})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Close()
+			var size int
+			var echo string
+			if err := res.Prep("size", &size).Prep("echo", &echo).Scan(); err != nil {
+				t.Fatal(err)
+			}
+			// Over TLS the server's figure counts its record overhead too.
+			if encrypted := dc.(*Connection).Encrypted; size != granted && !(encrypted && size > granted) {
+				t.Errorf("asked %d: the driver framed at %d, the server's session at %d", ask, granted, size)
+			}
+			if echo != text {
+				t.Errorf("asked %d: value of %d bytes read back as %d", ask, len(text), len(echo))
+			}
+			t.Logf("asked %d, granted %d, the server's session at %d", ask, granted, size)
+		})
 	}
 }

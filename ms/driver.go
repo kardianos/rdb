@@ -92,6 +92,9 @@ func (dr *Driver) Open(ctx context.Context, c *rdb.Config) (rdb.DriverConn, erro
 	if err != nil {
 		return nil, err
 	}
+	if _, err := askPacketSize(c); err != nil {
+		return nil, err
+	}
 
 	// Check if we already know this server doesn't support TDS 8.0.
 	// This cache is only used for auto-detection, not for explicit tds8=only mode.

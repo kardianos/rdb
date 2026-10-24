@@ -74,6 +74,17 @@ To prevent truncation, set TEXTSIZE in your connection's ResetQuery configuratio
 
 Reference: https://learn.microsoft.com/en-us/sql/t-sql/statements/set-textsize-transact-sql
 
+# Packet size
+
+The packet_size DSN setting (Config.PacketSize) asks the server for a network
+packet size, 512 to 32767 bytes; the default is 4096. The server grants a size
+at or below the one asked, which the connection then frames and reads packets
+at (Connection.PacketSize). Over an encrypted connection, the default, SQL
+Server grants at most 16384; asked for 32767 without encryption it grants
+32576. Larger packets mostly help bulk loads and large values.
+
+	ms://user:pass@host?db=MatchX&packet_size=32767
+
 # Always Encrypted
 
 Give the column encryption keys in the DSN, one column_key per key, in the

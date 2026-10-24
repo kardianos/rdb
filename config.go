@@ -78,6 +78,12 @@ type Config struct {
 	// ResetQuery is executed after the connection is reset.
 	ResetQuery string
 
+	// PacketSize is the network packet size, in bytes, to ask the server for.
+	// The server may grant another size, which packets are then framed at.
+	// Zero asks for the driver's default. SQL Server takes 512 to 32767,
+	// with 4096 the default.
+	PacketSize int
+
 	// ColumnKeys are SQL Server Always Encrypted column encryption keys, each
 	// in the text form of package ms/aecrypt ("<fingerprint>.<key>"). With any
 	// set, the connection decrypts encrypted result columns and encrypts the
@@ -116,6 +122,8 @@ const optPrefix = "opt_"
 //	                                     SQL Server doens't send intermediate certificates.
 //	                                     May be required even if root CA is known and trusted.
 //	   insecure_skip_verify=<bool>:      INSECURE. Skip  encryption certificate verification.
+//	   packet_size=<int>:                Network packet size to ask for, in bytes.
+//	                                     SQL Server: 512 to 32767, default 4096.
 //	   column_key=<string>:              SQL Server Always Encrypted column encryption key,
 //	                                     "<fingerprint>.<key>" (see ms/aecrypt), repeatable.
 //	   opt_<any>=<any>:                  include values, unchecked here, into KV. "opt_" prefix is stripped.
@@ -218,6 +226,11 @@ func ParseConfigURL(connectionString string) (*Config, error) {
 			}
 		case "expand_by":
 			conf.ExpandPoolBy, err = strconv.Atoi(v0)
+			if err != nil {
+				return nil, fmt.Errorf("DSN property %q: %w", key, err)
+			}
+		case "packet_size":
+			conf.PacketSize, err = strconv.Atoi(v0)
 			if err != nil {
 				return nil, fmt.Errorf("DSN property %q: %w", key, err)
 			}

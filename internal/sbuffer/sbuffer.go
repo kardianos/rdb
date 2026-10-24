@@ -36,6 +36,10 @@ type Buffer interface {
 	// Called after using the slice returned from Next. This frees
 	// the underlying buffer for more data.
 	Used(used int)
+
+	// Grow makes the buffer hold at least size bytes, keeping the data not
+	// yet used. A slice returned from Next before is not to be used after.
+	Grow(size int)
 }
 
 type ConnReadDeadline interface {
@@ -85,6 +89,16 @@ func (b *buffer) Next(ctx context.Context, needed int) ([]byte, error) {
 		return out, fmt.Errorf("requested %d, but received %d bytes", needed, len(out))
 	}
 	return out, err
+}
+
+func (b *buffer) Grow(size int) {
+	if size <= len(b.backer) {
+		return
+	}
+	backer := make([]byte, size)
+	b.head = copy(backer, b.backer[b.tail:b.head])
+	b.tail = 0
+	b.backer = backer
 }
 
 func (b *buffer) Used(used int) {

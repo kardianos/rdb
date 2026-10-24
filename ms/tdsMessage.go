@@ -60,9 +60,13 @@ const (
 )
 
 const (
-	// defaultPacketSize is the packet size of a connection, which its login
-	// asks for.
+	// defaultPacketSize is the packet size of a connection until its login
+	// negotiates another (MS-TDS 2.2.3.1.3), and the size a login asks for
+	// when the config names none.
 	defaultPacketSize = 4096
+	// minPacketSize and maxPacketSize bound a negotiated packet size.
+	minPacketSize = 512
+	maxPacketSize = 32767
 
 	packetHeaderSize = 8
 )
@@ -125,13 +129,26 @@ type PacketWriter struct {
 }
 
 func NewPacketWriter(w connWriteDeadline) *PacketWriter {
-	return &PacketWriter{
+	tds := &PacketWriter{
 		w:             w,
-		buffer:        bytes.NewBuffer(make([]byte, 0, defaultPacketSize)),
-		frame:         make([]byte, defaultPacketSize),
 		cancelTimeout: 30 * time.Second,
 		single:        sync2.NewSemaphore(1),
 	}
+	tds.setPacketSize(defaultPacketSize)
+	return tds
+}
+
+// setPacketSize frames the messages begun after it in packets of size bytes.
+func (tds *PacketWriter) setPacketSize(size int) {
+	if len(tds.frame) == size {
+		return
+	}
+	tds.frame = make([]byte, size)
+	if tds.buffer == nil {
+		tds.buffer = bytes.NewBuffer(make([]byte, 0, size))
+		return
+	}
+	tds.buffer.Grow(size)
 }
 
 func (tds *PacketWriter) BeginMessage(ctx context.Context, PacketType PacketType, reset bool) error {
@@ -472,12 +489,22 @@ type PacketReader struct {
 	buffer sbuffer.Buffer
 	// Reusable assembly buffer for MessageReader.fill (connection-scoped).
 	msgBuf []byte
+	// packetSize is the length of the largest packet read.
+	packetSize int
 }
 
 func NewPacketReader(r sbuffer.ConnReadDeadline) *PacketReader {
 	return &PacketReader{
-		buffer: sbuffer.NewBuffer(r, defaultPacketSize),
+		buffer:     sbuffer.NewBuffer(r, defaultPacketSize),
+		packetSize: defaultPacketSize,
 	}
+}
+
+// setPacketSize reads packets of up to size bytes from the next one. It is
+// called between messages.
+func (tds *PacketReader) setPacketSize(size int) {
+	tds.packetSize = size
+	tds.buffer.Grow(size)
 }
 
 func (tds *PacketReader) BeginMessage(_ context.Context, expectType PacketType) *MessageReader {
@@ -530,12 +557,13 @@ func (mr *MessageReader) Next(ctx context.Context) ([]byte, error) {
 		debugMessage = make([]byte, 8)
 		copy(debugMessage, bb)
 	}
-	mr.length = int(binary.BigEndian.Uint16(bb[2:])) - 8
+	length := int(binary.BigEndian.Uint16(bb[2:]))
 	buf.Used(8)
 
-	if mr.length > defaultPacketSize {
-		panic("packet length too large")
+	if length < packetHeaderSize || length > mr.packet.packetSize {
+		return nil, fmt.Errorf("ms: packet length %d is outside %d to %d", length, packetHeaderSize, mr.packet.packetSize)
 	}
+	mr.length = length - packetHeaderSize
 	bb, err = buf.Next(ctx, mr.length)
 	if debugProto {
 		fmt.Println("Server -> Client")

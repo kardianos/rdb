@@ -75,6 +75,13 @@ var configTestPass = map[string]*Config{
 		ColumnKeys: []string{"8xMmOS3TniY.D_nkUzXfPex74GSfdB5uqHDp1J0W_kvnQ3ziJIn0jq0", "AAAAAAAAAAA.BBBB"},
 		KV:         make(map[string]interface{}),
 	},
+	"driver://localUrl?db=mydatabase&packet_size=32767": {
+		DriverName: "driver",
+		Hostname:   "localUrl",
+		Database:   "mydatabase",
+		PacketSize: 32767,
+		KV:         make(map[string]interface{}),
+	},
 	"sqlite:///srv/folder/file.sqlite3": {
 		DriverName: "sqlite",
 		Username:   "",

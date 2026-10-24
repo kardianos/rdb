@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/kardianos/rdb"
@@ -151,6 +152,10 @@ type ServerInfo struct {
 
 	UTF8Supported    bool // Server acknowledged UTF8_SUPPORT feature extension.
 	ColumnEncryption bool // Server acknowledged COLUMNENCRYPTION (Always Encrypted).
+
+	// PacketSize is the packet size the server granted (ENVCHANGE type 4),
+	// often a little less than the size asked for; zero if it sent none.
+	PacketSize int
 }
 
 func (si *ServerInfo) String() string {
@@ -219,9 +224,25 @@ func (tds *PacketReader) Prelogin(ctx context.Context) (*ServerConnection, error
 	return si, nil
 }
 
+// askPacketSize is the packet size a login asks for: the configured size,
+// or the default when none is.
+func askPacketSize(config *rdb.Config) (int, error) {
+	size := config.PacketSize
+	if size == 0 {
+		return defaultPacketSize, nil
+	}
+	if size < minPacketSize || size > maxPacketSize {
+		return 0, fmt.Errorf("ms: packet size %d is outside %d to %d", size, minPacketSize, maxPacketSize)
+	}
+	return size, nil
+}
+
 // Write LOGIN7. Page 53.
 func (tds *PacketWriter) Login(ctx context.Context, config *rdb.Config) error {
-	var err error
+	packetSize, err := askPacketSize(config)
+	if err != nil {
+		return err
+	}
 	/*
 		Versions:
 		Length uint32
@@ -354,7 +375,7 @@ func (tds *PacketWriter) Login(ctx context.Context, config *rdb.Config) error {
 
 	binary.LittleEndian.PutUint32(buf[0:], uint32(at))           // Total length.
 	binary.BigEndian.PutUint32(buf[4:], protoVersionMax)         // TDSVersion.
-	binary.LittleEndian.PutUint32(buf[8:], defaultPacketSize)    // PacketSize.
+	binary.LittleEndian.PutUint32(buf[8:], uint32(packetSize))   // PacketSize.
 	binary.LittleEndian.PutUint32(buf[12:], 4176642822)          // ClientProgVer.
 	binary.LittleEndian.PutUint32(buf[16:], uint32(os.Getpid())) // ClientPID.
 	binary.LittleEndian.PutUint32(buf[20:], 0)                   // ConnectionID.
@@ -410,6 +431,23 @@ func (tds *PacketWriter) Login(ctx context.Context, config *rdb.Config) error {
 	}
 
 	return nil
+}
+
+// envPacketSize is the ENVCHANGE type of the packet size.
+const envPacketSize = 4
+
+// parsePacketSizeEnv reads the new value of a packet size ENVCHANGE: a
+// B_VARCHAR holding the size in decimal, followed by the old value.
+func parsePacketSizeEnv(b []byte) (int, error) {
+	if len(b) < 1 || len(b) < 1+2*int(b[0]) {
+		return 0, fmt.Errorf("ms: login response: packet size ENVCHANGE too short")
+	}
+	text := uconv.Decode.ToString(b[1 : 1+2*int(b[0])])
+	size, err := strconv.Atoi(text)
+	if err != nil || size < minPacketSize || size > maxPacketSize {
+		return 0, fmt.Errorf("ms: login response: packet size %q is outside %d to %d", text, minPacketSize, maxPacketSize)
+	}
+	return size, nil
 }
 
 func (tds *PacketReader) LoginAck(ctx context.Context) (*ServerInfo, error) {
@@ -528,12 +566,24 @@ func (tds *PacketReader) LoginAck(ctx context.Context) (*ServerInfo, error) {
 				at++ // Skip terminator.
 			}
 		case tokenEnvChange:
-			// 2-byte length prefix, skip payload.
+			// 2-byte length prefix, then the type and its values.
 			if at+2 > len(bb) {
 				break
 			}
 			length := int(binary.LittleEndian.Uint16(bb[at:]))
-			at += 2 + length
+			at += 2
+			if at+length > len(bb) {
+				at = len(bb)
+				break
+			}
+			env := bb[at : at+length]
+			at += length
+			if len(env) > 0 && env[0] == envPacketSize {
+				si.PacketSize, err = parsePacketSizeEnv(env[1:])
+				if err != nil {
+					return nil, err
+				}
+			}
 		case tokenInfo, tokenError:
 			// 2-byte length prefix, skip payload.
 			if at+2 > len(bb) {
