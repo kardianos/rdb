@@ -12,7 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
+	"sync"
 	"time"
 
 	"github.com/kardianos/rdb/internal/pools/sync2"
@@ -60,22 +60,44 @@ const (
 )
 
 const (
-	maxPacketSize     = 1024 * 4
-	maxPacketSizeBody = maxPacketSize - 8
+	// defaultPacketSize is the packet size of a connection, which its login
+	// asks for.
+	defaultPacketSize = 4096
+
+	packetHeaderSize = 8
 )
+
+// aLongTimeAgo is a write deadline that has passed: set on a connection, it
+// ends the write blocked on it at once.
+var aLongTimeAgo = time.Unix(1, 0)
 
 type connWriteDeadline interface {
 	io.Writer
 	SetWriteDeadline(t time.Time) error
 }
 
+// PacketWriter frames messages into packets and writes them to w.
+//
+// A packet is written whole or not at all. No deadline is set on the write of
+// a request's packet: one that expired would leave the packet sent in part
+// (and a TLS connection unusable). A write that fails leaves the stream
+// mid-packet, so the writer is then broken and every later message fails with
+// the error that broke it.
+//
+// A request's context is checked before each of its packets. When it has
+// ended before the last packet, the request is cancelled as MS-TDS 2.2.1.7
+// says: one with no packet written is dropped, and one with packets written
+// is ended by a packet with the IGNORE and EOM bits set. The connection's
+// cancel watcher (interrupt) cuts the packet being written when the context
+// ends, as its write waits on a server that is not reading, and sends an
+// attention for a request that was written whole.
 type PacketWriter struct {
 	w          connWriteDeadline
 	PacketType PacketType
 
 	buffer *bytes.Buffer
 
-	// Reused packet frame (header + body) to avoid per-packet make.
+	// Reused packet frame (header + body), the length of a packet.
 	frame []byte
 	// Scratch for little-endian integer encodes into buffer.
 	intScratch [8]byte
@@ -84,17 +106,31 @@ type PacketWriter struct {
 
 	packetNumber uint8
 	resetPacket  bool
-	open         bool
+	started      bool // A packet of the open message has been written.
+
+	// cancelTimeout bounds the write of a packet sent to cancel a request:
+	// the IGNORE packet that ends a request written in part, or an attention.
+	cancelTimeout time.Duration
 
 	single *sync2.Semaphore
+
+	// mu orders the cancel watcher, on its own goroutine, against the packet
+	// writes of a request. The fields below it are written under mu.
+	mu        sync.Mutex
+	open      bool  // A message is begun and has not ended.
+	abandoned bool  // The last message ended before its last packet.
+	writing   bool  // A packet of a request is being written to w.
+	cut       bool  // The cancel watcher cut the packet being written.
+	err       error // The stream is broken: a packet went out in part.
 }
 
 func NewPacketWriter(w connWriteDeadline) *PacketWriter {
 	return &PacketWriter{
-		w:      w,
-		buffer: bytes.NewBuffer(make([]byte, 0, maxPacketSize)),
-		frame:  make([]byte, maxPacketSize),
-		single: sync2.NewSemaphore(1),
+		w:             w,
+		buffer:        bytes.NewBuffer(make([]byte, 0, defaultPacketSize)),
+		frame:         make([]byte, defaultPacketSize),
+		cancelTimeout: 30 * time.Second,
+		single:        sync2.NewSemaphore(1),
 	}
 }
 
@@ -103,12 +139,23 @@ func (tds *PacketWriter) BeginMessage(ctx context.Context, PacketType PacketType
 	if err != nil {
 		return err
 	}
+	tds.mu.Lock()
+	err = tds.err
+	if err == nil {
+		tds.open = true
+		tds.abandoned = false
+	}
+	tds.mu.Unlock()
+	if err != nil {
+		tds.single.Release()
+		return err
+	}
 	tds.buffer.Reset()
 
 	tds.resetPacket = reset
 	tds.PacketType = PacketType
 	tds.packetNumber = 0
-	tds.open = true
+	tds.started = false
 	return nil
 }
 
@@ -161,107 +208,264 @@ func (tds *PacketWriter) UCS2Prefixed(prefix, s string) []byte {
 }
 
 func (tds *PacketWriter) EndMessage(ctx context.Context) error {
-	if !tds.open {
-		tds.single.Release()
-		return nil
-	}
 	_, err := tds.writeClose(ctx, nil, true)
 	return err
 }
 
-const writeContextCheckPeriod = time.Millisecond * 120
+var errNoMessage = errors.New("ms: no message is open on the packet writer")
 
 func (tds *PacketWriter) writeClose(ctx context.Context, bb []byte, closeMessage bool) (int, error) {
-	var SPID uint16
-
-	var n, localN int
-	var err error
-
+	if !tds.open {
+		// The message ended already: written whole, or given up on an error
+		// that was returned then.
+		tds.mu.Lock()
+		err := tds.err
+		tds.mu.Unlock()
+		if err == nil {
+			err = errNoMessage
+		}
+		return 0, err
+	}
 	bufN, _ := tds.buffer.Write(bb)
+	body := len(tds.frame) - packetHeaderSize
 
 	for {
+		l := body
 		status := statusNormal
-		if tds.resetPacket {
-			tds.resetPacket = false
-			status |= statusResetConnection
-		}
-
-		l := maxPacketSizeBody
-		if tds.buffer.Len() <= maxPacketSizeBody {
+		if tds.buffer.Len() <= body {
 			if !closeMessage {
-				return bufN, err
+				return bufN, nil
 			}
 			l = tds.buffer.Len()
-			status |= statusEOM
-			tds.open = false
+			status = statusEOM
 		}
-
-		length := l + 8 // Header is 8 bytes.
-
-		buf := tds.frame[:length]
-
-		// Write packet to writer.
-		// MsgType - uint8
-		buf[0] = byte(tds.PacketType)
-
-		// MsgStatus - uint8
-		buf[1] = byte(status)
-
-		// Length - uint16, include all headers and entire length.
-		binary.BigEndian.PutUint16(buf[2:], uint16(length))
-
-		// SPID - uint16, either send server ID or zero.
-		binary.BigEndian.PutUint16(buf[4:], SPID)
-
-		// PacketID - uint8, increment each time it is sent, allow overflow. for a given message.
-		buf[6] = tds.packetNumber
-		tds.packetNumber++
-
-		// Window - uint8, should be zero. Ignored.
-		buf[7] = 0
-
-		// PacketData
-		copy(buf[8:], tds.buffer.Next(l))
-
-		if debugProto {
-			fmt.Println("Client -> Server")
-			fmt.Println(hex.Dump(buf))
+		stopped, err := tds.writePacket(ctx, status, l)
+		if stopped {
+			return bufN, tds.abandon(err)
 		}
-
-		remain := buf
-		for range 3 {
-			if err := ctx.Err(); err != nil {
-				return bufN, err
-			}
-			err = tds.w.SetWriteDeadline(time.Now().Add(writeContextCheckPeriod))
-			if err != nil {
-				tds.single.Release()
-				return bufN, err
-			}
-			localN, err = tds.w.Write(remain)
-			remain = remain[localN:]
-			n += localN
-			if err != nil {
-				if errors.Is(err, os.ErrDeadlineExceeded) {
-					err = nil
-					if len(remain) == 0 {
-						break
-					}
-					continue
-				}
-				tds.single.Release()
-				return bufN, err
-			}
-			if len(remain) == 0 {
-				break
-			}
-		}
-		if statusEOM&status != 0 {
-			tds.single.Release()
+		if err != nil {
+			tds.end(true)
 			return bufN, err
 		}
-
+		if status&statusEOM != 0 {
+			tds.end(false)
+			return bufN, nil
+		}
 	}
+}
+
+// writePacket frames the next l bytes of the buffer as a packet of the open
+// message and writes it whole. It writes nothing when the writer is broken,
+// or when ctx has ended, which it reports as stopped.
+func (tds *PacketWriter) writePacket(ctx context.Context, status MsgStatus, l int) (stopped bool, err error) {
+	// The context is checked under mu: the cancel watcher, which takes mu
+	// only once the context has ended, either finds this packet being written
+	// or leaves it to be stopped here.
+	tds.mu.Lock()
+	err = tds.err
+	if err == nil {
+		if err = ctx.Err(); err != nil {
+			stopped = true
+		} else {
+			tds.writing = true
+		}
+	}
+	tds.mu.Unlock()
+	if err != nil {
+		return stopped, err
+	}
+
+	if tds.resetPacket {
+		tds.resetPacket = false
+		status |= statusResetConnection
+	}
+	length := l + packetHeaderSize
+	buf := tds.frame[:length]
+
+	// MsgType - uint8
+	buf[0] = byte(tds.PacketType)
+
+	// MsgStatus - uint8
+	buf[1] = byte(status)
+
+	// Length - uint16, include all headers and entire length.
+	binary.BigEndian.PutUint16(buf[2:], uint16(length))
+
+	// SPID - uint16, either send server ID or zero.
+	binary.BigEndian.PutUint16(buf[4:], 0)
+
+	// PacketID - uint8, increment each time it is sent, allow overflow. for a given message.
+	buf[6] = tds.packetNumber
+	tds.packetNumber++
+
+	// Window - uint8, should be zero. Ignored.
+	buf[7] = 0
+
+	// PacketData
+	copy(buf[packetHeaderSize:], tds.buffer.Next(l))
+
+	if debugProto {
+		fmt.Println("Client -> Server")
+		fmt.Println(hex.Dump(buf))
+	}
+
+	err = writeFull(tds.w, buf)
+	tds.started = true
+
+	tds.mu.Lock()
+	tds.writing = false
+	switch {
+	case tds.cut:
+		// Cut, the write may yet have ended whole, but the deadline set to
+		// cut it ends every later one.
+		err = tds.err
+	case err != nil:
+		tds.err = err
+	}
+	tds.mu.Unlock()
+	return false, err
+}
+
+// abandon ends the open request before its last packet, as its context
+// ended with err, and returns err. A request with no packet written is
+// dropped. One with packets written is ended by a packet with the IGNORE and
+// EOM bits set, which the server answers with a DONE that has DONE_ERROR set
+// (MS-TDS 2.2.1.7); an attention would not cancel it.
+func (tds *PacketWriter) abandon(err error) error {
+	tds.buffer.Reset()
+	tds.resetPacket = false
+	if tds.started {
+		werr := tds.writeControl(tds.PacketType, statusEOM|statusIgnore, tds.packetNumber)
+		switch {
+		case werr == nil:
+		case err == nil:
+			err = werr
+		default:
+			err = fmt.Errorf("%w; ending the request written in part: %w", err, werr)
+		}
+	}
+	tds.end(true)
+	return err
+}
+
+// end ends the open message and releases the writer. abandoned reports that
+// the message ended before its last packet was written.
+func (tds *PacketWriter) end(abandoned bool) {
+	tds.mu.Lock()
+	tds.open = false
+	tds.abandoned = abandoned
+	tds.mu.Unlock()
+	tds.single.Release()
+}
+
+// cancelMessage gives up the open message, if one is, as abandon does when
+// its context ends: no more of it is written. The caller returns the error
+// it gives up on.
+func (tds *PacketWriter) cancelMessage() {
+	if tds.open {
+		tds.abandon(nil)
+	}
+}
+
+// writeControl writes a packet of no data that cancels a request: the IGNORE
+// packet that ends one written in part, or an attention. It is written after
+// the request's context ended, so its write has a deadline, cancelTimeout; a
+// write that fails, the deadline's included, breaks the writer.
+func (tds *PacketWriter) writeControl(pt PacketType, status MsgStatus, packetID uint8) error {
+	tds.mu.Lock()
+	err := tds.err
+	tds.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	var p [packetHeaderSize]byte
+	p[0] = byte(pt)
+	p[1] = byte(status)
+	binary.BigEndian.PutUint16(p[2:], packetHeaderSize)
+	p[6] = packetID
+
+	if debugProto {
+		fmt.Println("Client -> Server")
+		fmt.Println(hex.Dump(p[:]))
+	}
+	if tds.cancelTimeout > 0 {
+		err = tds.w.SetWriteDeadline(time.Now().Add(tds.cancelTimeout))
+	}
+	if err == nil {
+		err = writeFull(tds.w, p[:])
+	}
+	if err == nil && tds.cancelTimeout > 0 {
+		err = tds.w.SetWriteDeadline(time.Time{})
+	}
+	if err != nil {
+		tds.mu.Lock()
+		if tds.err == nil {
+			tds.err = err
+		}
+		err = tds.err
+		tds.mu.Unlock()
+	}
+	return err
+}
+
+// interrupt is called by the cancel watcher once the context of the request
+// being sent or run has ended, with its cause. It reports whether an
+// attention is to cancel the request: one written whole. A packet being
+// written is cut, as its write may wait for ever on a server that does not
+// read, which leaves the stream mid-packet and breaks the writer. A request
+// between packets is left to the writer, which stops it at its next packet.
+func (tds *PacketWriter) interrupt(cause error) (attention bool) {
+	tds.mu.Lock()
+	defer tds.mu.Unlock()
+	switch {
+	case tds.err != nil:
+		return false
+	case tds.writing:
+		tds.cut = true
+		tds.err = fmt.Errorf("ms: request cancelled while one of its packets was being written, the connection is unusable: %w", cause)
+		tds.w.SetWriteDeadline(aLongTimeAgo)
+		return false
+	case tds.open:
+		return false
+	}
+	return !tds.abandoned
+}
+
+// attention sends an attention, which cancels the request the server runs,
+// once no message is being written. It sends none when the last request was
+// given up before its last packet, or the writer is broken. sent reports
+// whether it wrote, even in part.
+func (tds *PacketWriter) attention(ctx context.Context) (sent bool, err error) {
+	err = tds.single.Acquire(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tds.single.Release()
+
+	tds.mu.Lock()
+	skip := tds.abandoned || tds.err != nil
+	tds.mu.Unlock()
+	if skip {
+		return false, nil
+	}
+	return true, tds.writeControl(packetAttention, statusEOM, 0)
+}
+
+// writeFull writes all of p to w. A Writer returns an error when it writes
+// less than all of p (io.Writer); one that writes nothing and returns none is
+// taken to have failed.
+func writeFull(w io.Writer, p []byte) error {
+	for len(p) > 0 {
+		n, err := w.Write(p)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		p = p[n:]
+	}
+	return nil
 }
 
 type PacketReader struct {
@@ -272,7 +476,7 @@ type PacketReader struct {
 
 func NewPacketReader(r sbuffer.ConnReadDeadline) *PacketReader {
 	return &PacketReader{
-		buffer: sbuffer.NewBuffer(r, maxPacketSize),
+		buffer: sbuffer.NewBuffer(r, defaultPacketSize),
 	}
 }
 
@@ -329,7 +533,7 @@ func (mr *MessageReader) Next(ctx context.Context) ([]byte, error) {
 	mr.length = int(binary.BigEndian.Uint16(bb[2:])) - 8
 	buf.Used(8)
 
-	if mr.length > maxPacketSize {
+	if mr.length > defaultPacketSize {
 		panic("packet length too large")
 	}
 	bb, err = buf.Next(ctx, mr.length)

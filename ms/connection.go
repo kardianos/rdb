@@ -103,9 +103,7 @@ func NewConnection(c net.Conn, defaultResetTimeout, RollbackTimeout time.Duratio
 	if RollbackTimeout <= 0 {
 		RollbackTimeout = time.Second * 30
 	}
-	return &Connection{
-		pw:      NewPacketWriter(c),
-		pr:      NewPacketReader(c),
+	tds := &Connection{
 		wc:      c,
 		opened:  time.Now(),
 		onClose: make(chan struct{}),
@@ -113,6 +111,15 @@ func NewConnection(c net.Conn, defaultResetTimeout, RollbackTimeout time.Duratio
 		defaultResetTimeout: defaultResetTimeout,
 		rollbackTimeout:     RollbackTimeout,
 	}
+	tds.setTransport(c)
+	return tds
+}
+
+// setTransport reads and writes packets on c from here on.
+func (tds *Connection) setTransport(c net.Conn) {
+	tds.pw = NewPacketWriter(c)
+	tds.pw.cancelTimeout = tds.rollbackTimeout
+	tds.pr = NewPacketReader(c)
 }
 
 // setupUTF8 configures UTF-8 state based on the server's login response.
@@ -212,8 +219,7 @@ func (tds *Connection) Open(ctx context.Context, config *rdb.Config) (*ServerInf
 		}
 
 		connSwitch.c = tds.wc
-		tds.pw = NewPacketWriter(tlsConn)
-		tds.pr = NewPacketReader(tlsConn)
+		tds.setTransport(tlsConn)
 		tds.Encrypted = true
 	}
 
@@ -288,8 +294,7 @@ func (tds *Connection) OpenTDS8(ctx context.Context, config *rdb.Config) (*Serve
 	}
 
 	// Switch to TLS connection for all further communication.
-	tds.pw = NewPacketWriter(tlsConn)
-	tds.pr = NewPacketReader(tlsConn)
+	tds.setTransport(tlsConn)
 	tds.Encrypted = true
 
 	// TDS 8.0: PRELOGIN is sent over TLS (encryption already established).
@@ -378,7 +383,10 @@ func (c *tlsHandshakeConn) Read(b []byte) (n int, err error) {
 
 func (c *tlsHandshakeConn) Write(b []byte) (n int, err error) {
 	if !c.packetPending {
-		c.conn.pw.BeginMessage(context.Background(), packetPreLogin, false)
+		err = c.conn.pw.BeginMessage(c.ctx, packetPreLogin, false)
+		if err != nil {
+			return 0, err
+		}
 		c.packetPending = true
 	}
 	_, err = c.conn.pw.Write(c.ctx, b)
@@ -766,23 +774,26 @@ func (tds *Connection) asyncWaitCancel(ctx context.Context, qdone <-chan struct{
 	default:
 	}
 
+	// A request still being written is not cancelled by an attention: its
+	// writer stops it at its next packet, and a packet whose write waits on
+	// the server is cut here.
+	if !tds.pw.interrupt(context.Cause(ctx)) {
+		return
+	}
+
 	cancelContext, stopCancelContext := context.WithTimeout(context.Background(), cancelTimeout)
 	defer stopCancelContext()
 
-	// Owed before it is sent: the acknowledgment can be read before
-	// EndMessage returns.
+	// Owed before it is sent: the acknowledgment can be read before the
+	// write returns.
 	tds.attnOwed.Store(true)
-	err := tds.pw.BeginMessage(cancelContext, packetAttention, false)
-	if err != nil {
+	sent, err := tds.pw.attention(cancelContext)
+	if !sent {
 		tds.attnOwed.Store(false)
-		// TODO: Determine a better error path.
-		log.Printf("Cancel begin message: %v", err)
-		return
 	}
-	err = tds.pw.EndMessage(cancelContext)
 	if err != nil {
 		// TODO: Determine a better error path.
-		log.Printf("Cancel end message: %v\n", err)
+		log.Printf("Cancel attention: %v", err)
 	}
 }
 
@@ -1186,14 +1197,17 @@ func (tds *Connection) sendRPC(ctx context.Context, sql string, truncValue bool,
 
 		paramNames, err := tds.paramDecl(params)
 		if err != nil {
+			w.cancelMessage()
 			return err
 		}
 		err = encodeParam(ctx, w, truncValue, tds.ProtocolVersion, rpcHeaderParam, []byte(sql), tds.paramCollation)
 		if err != nil {
+			w.cancelMessage()
 			return err
 		}
 		err = encodeParam(ctx, w, truncValue, tds.ProtocolVersion, rpcHeaderParam, paramNames, tds.paramCollation)
 		if err != nil {
+			w.cancelMessage()
 			return err
 		}
 	} else {
@@ -1213,6 +1227,7 @@ func (tds *Connection) sendRPC(ctx context.Context, sql string, truncValue bool,
 			err = encodeParam(ctx, w, truncValue, tds.ProtocolVersion, &adjusted, param.Value, tds.paramCollation)
 		}
 		if err != nil {
+			w.cancelMessage()
 			return err
 		}
 	}
@@ -1256,12 +1271,10 @@ func (tds *Connection) sendBulk(ctx context.Context, bulk rdb.Bulk, truncValue b
 	}
 	var complete bool
 	defer func() {
-		if complete {
-			return
-		}
-		emErr := w.EndMessage(ctx)
-		if err == nil && emErr != nil {
-			err = emErr
+		if !complete {
+			// Given up part way: the rows written so far are not to be taken
+			// for the whole load.
+			w.cancelMessage()
 		}
 	}()
 

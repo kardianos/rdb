@@ -44,16 +44,19 @@ func buildTDSPacket(pt PacketType, body []byte) []byte {
 	return buf
 }
 
-// buildMultiPacket splits body into maxPacketSizeBody-sized TDS packets.
+// defaultPacketBody is the data a packet of the default size holds.
+const defaultPacketBody = defaultPacketSize - packetHeaderSize
+
+// buildMultiPacket splits body into defaultPacketBody-sized TDS packets.
 func buildMultiPacket(pt PacketType, body []byte) []byte {
 	var out []byte
 	packetNum := byte(0)
 	for len(body) > 0 {
 		chunk := body
 		eom := true
-		if len(chunk) > maxPacketSizeBody {
-			chunk = body[:maxPacketSizeBody]
-			body = body[maxPacketSizeBody:]
+		if len(chunk) > defaultPacketBody {
+			chunk = body[:defaultPacketBody]
+			body = body[defaultPacketBody:]
 			eom = false
 		} else {
 			body = nil
@@ -198,7 +201,7 @@ func BenchmarkPacketWriterMultiPacket(b *testing.B) {
 	ctx := context.Background()
 	sink := &bytes.Buffer{}
 	w := NewPacketWriter(&deadlineNop{w: sink})
-	payload := make([]byte, maxPacketSizeBody*3+100)
+	payload := make([]byte, defaultPacketBody*3+100)
 	for i := range payload {
 		payload[i] = byte(i)
 	}
@@ -248,7 +251,7 @@ func BenchmarkMessageReaderFetch(b *testing.B) {
 }
 
 func BenchmarkMessageReaderMultiPacket(b *testing.B) {
-	body := make([]byte, maxPacketSizeBody*2+500)
+	body := make([]byte, defaultPacketBody*2+500)
 	for i := range body {
 		body[i] = byte(i)
 	}
@@ -297,11 +300,11 @@ func (v *discardValuer) RowsAffected(count uint64) {}
 
 // prepValuer mimics rdb.valuer Prep destinations for the synthetic int+nvarchar stream.
 type prepValuer struct {
-	rows   int
-	id     int32
-	name   string
-	prep   []interface{}
-	cols   int
+	rows int
+	id   int32
+	name string
+	prep []interface{}
+	cols int
 }
 
 func (v *prepValuer) Columns(cc []*rdb.Column) error {

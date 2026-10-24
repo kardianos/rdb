@@ -94,7 +94,10 @@ func (tds *PacketWriter) PreLogin(ctx context.Context, instance string, encrypt 
 		addToken(preloginInstance, uconv.Encode.FromString(instance))
 	}
 
-	tds.BeginMessage(ctx, packetPreLogin, false)
+	err = tds.BeginMessage(ctx, packetPreLogin, false)
+	if err != nil {
+		return err
+	}
 
 	tokenListLen := uint16((5 * len(opts)) + 1)
 	payload := make([]byte, 0, 20)
@@ -351,7 +354,7 @@ func (tds *PacketWriter) Login(ctx context.Context, config *rdb.Config) error {
 
 	binary.LittleEndian.PutUint32(buf[0:], uint32(at))           // Total length.
 	binary.BigEndian.PutUint32(buf[4:], protoVersionMax)         // TDSVersion.
-	binary.LittleEndian.PutUint32(buf[8:], maxPacketSize)        // PacketSize.
+	binary.LittleEndian.PutUint32(buf[8:], defaultPacketSize)    // PacketSize.
 	binary.LittleEndian.PutUint32(buf[12:], 4176642822)          // ClientProgVer.
 	binary.LittleEndian.PutUint32(buf[16:], uint32(os.Getpid())) // ClientPID.
 	binary.LittleEndian.PutUint32(buf[20:], 0)                   // ConnectionID.
@@ -391,7 +394,10 @@ func (tds *PacketWriter) Login(ctx context.Context, config *rdb.Config) error {
 	// Append FeatureExt data after all token data.
 	copy(buf[featureExtOffset:], featureExtData)
 
-	tds.BeginMessage(ctx, packetTDS7Login, false)
+	err = tds.BeginMessage(ctx, packetTDS7Login, false)
+	if err != nil {
+		return err
+	}
 
 	_, err = tds.Write(ctx, buf)
 	if err != nil {
