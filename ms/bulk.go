@@ -16,6 +16,12 @@ type Bulk struct {
 	KBPerBatch       int
 	RowsPerBatch     int
 
+	// Order is the ORDER hint: the order the rows come in, each a column
+	// with ASC or DESC, as "k ASC". When it is the order of the table's
+	// clustered index the server skips sorting the rows, and fails the load
+	// on a row out of that order.
+	Order []string
+
 	TableName string
 	Columns   []rdb.Param
 
@@ -78,6 +84,14 @@ func (b *Bulk) Start() (sql string, col []rdb.Param, err error) {
 	}
 	if b.RowsPerBatch > 0 {
 		writeWith(fmt.Sprintf("ROWS_PER_BATCH=%d", b.RowsPerBatch))
+	}
+	if len(b.Order) > 0 {
+		for _, o := range b.Order {
+			if strings.TrimSpace(o) == "" {
+				return "", b.Columns, fmt.Errorf("empty column in bulk insert order")
+			}
+		}
+		writeWith("ORDER(" + strings.Join(b.Order, ", ") + ")")
 	}
 	if withCount > 0 {
 		buf.WriteString("\n)")

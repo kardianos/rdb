@@ -13,6 +13,27 @@ import (
 	"github.com/kardianos/rdb"
 )
 
+func TestBulkStartHints(t *testing.T) {
+	b := &Bulk{
+		TableName: "kv",
+		Columns:   []rdb.Param{{Name: "k", Type: rdb.Integer}, {Name: "n", Type: rdb.Integer}},
+		TabLock:   true,
+		Order:     []string{"k ASC", "n DESC"},
+	}
+	sql, _, err := b.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "insert bulk kv (\n\tk bigint,\n\tn bigint\n) with (\n\tTABLOCK,\n\tORDER(k ASC, n DESC)\n);"
+	if sql != want {
+		t.Errorf("got:\n%s\nwant:\n%s", sql, want)
+	}
+	b.Order = []string{"k ASC", " "}
+	if _, _, err := b.Start(); err == nil {
+		t.Error("an empty order column: no error")
+	}
+}
+
 func TestBulkInsert(t *testing.T) {
 	checkSkip(t)
 
@@ -171,6 +192,66 @@ drop table if exists %[1]s;
 				t.Fatalf("expected %d rows, got %d rows", item.RowMax, ct)
 			}
 		})
+	}
+}
+
+// TestBulkOrder loads rows with the ORDER hint of the table's clustered
+// index: rows out of that order into the empty table, which the server
+// refuses as the hint says they are sorted, then rows in order.
+func TestBulkOrder(t *testing.T) {
+	checkSkip(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	conn, err := db.Normal().Connection(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	exec := func(sql string) error {
+		_, err := conn.Query(ctx, &rdb.Command{SQL: sql, Arity: rdb.Zero})
+		return err
+	}
+	if err := exec(`
+drop table if exists rdb_bulk_order;
+create table rdb_bulk_order (k bigint not null primary key, v nvarchar(100) not null);
+`); err != nil {
+		t.Fatal(err)
+	}
+	defer exec(`drop table if exists rdb_bulk_order;`)
+
+	load := func(key func(i int) int64) error {
+		const rows = 5000
+		i := 0
+		_, err := conn.Query(ctx, &rdb.Command{
+			Arity: rdb.ZeroMust,
+			Bulk: &Bulk{
+				TableName: "rdb_bulk_order",
+				Columns:   []rdb.Param{{Name: "k", Type: rdb.Integer}, {Name: "v", Type: rdb.Text, Length: 100}},
+				TabLock:   true,
+				Order:     []string{"k ASC"},
+				Row: func(row []rdb.Param) error {
+					if i >= rows {
+						return io.EOF
+					}
+					row[0].Value = key(i)
+					row[1].Value = "ordered"
+					i++
+					return nil
+				},
+			},
+		})
+		return err
+	}
+	err = load(func(i int) int64 { return int64(1_000_000 - i) })
+	if err == nil {
+		t.Fatal("rows out of order: no error, want the server to refuse them")
+	}
+	t.Log(err)
+	if err := exec(`truncate table rdb_bulk_order;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := load(func(i int) int64 { return int64(i) }); err != nil {
+		t.Fatalf("rows in order: %v", err)
 	}
 }
 
