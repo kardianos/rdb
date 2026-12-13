@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kardianos/rdb"
 	"github.com/kardianos/rdb/internal/uconv"
@@ -143,8 +144,10 @@ func encodeValue(ctx context.Context, w *PacketWriter, ti paramTypeInfo, param *
 				w.WriteUint64(textUnknown)
 				var err error
 				var n int
+				// The first held bytes of bb are a UTF-8 character the last Read cut off.
+				held := 0
 				for {
-					n, err = reader.Read(bb)
+					n, err = reader.Read(bb[held:])
 					if err != nil {
 						if err == io.EOF {
 							break
@@ -154,13 +157,28 @@ func encodeValue(ctx context.Context, w *PacketWriter, ti paramTypeInfo, param *
 
 					writeBb := bb[:n]
 					if ti.NChar {
-						writeBb = w.UCS2FromBytes(bb[:n])
+						filled := held + n
+						held = incompleteUTF8Len(bb[:filled])
+						writeBb = w.UCS2FromBytes(bb[:filled-held])
+						copy(bb, bb[filled-held:filled])
+						if len(writeBb) == 0 {
+							// The Read only began a character; a zero-length chunk would end the value.
+							continue
+						}
 					}
 					w.WriteUint32(uint32(len(writeBb)))
 					// Use w.Write() to write to buffer and attempt to send.
 					// This should prevent the internal buffer from getting too big.
 					_, err = w.Write(ctx, writeBb)
 					if err != nil {
+						return fmt.Errorf("failed to write internal buffer: %w", err)
+					}
+				}
+				if held > 0 {
+					// The value ended inside a character; its bytes go as U+FFFD.
+					writeBb := w.UCS2FromBytes(bb[:held])
+					w.WriteUint32(uint32(len(writeBb)))
+					if _, err = w.Write(ctx, writeBb); err != nil {
 						return fmt.Errorf("failed to write internal buffer: %w", err)
 					}
 				}
@@ -1051,6 +1069,21 @@ func encodeValue(ctx context.Context, w *PacketWriter, ti paramTypeInfo, param *
 		w.WriteUint32(0) // End of chunks.
 		return nil
 	}
+}
+
+// incompleteUTF8Len returns the length of a UTF-8 character cut off at the
+// end of b, 0 to 3.
+func incompleteUTF8Len(b []byte) int {
+	for i := len(b) - 1; i >= 0 && i > len(b)-utf8.UTFMax; i-- {
+		if !utf8.RuneStart(b[i]) {
+			continue
+		}
+		if utf8.FullRune(b[i:]) {
+			return 0
+		}
+		return len(b) - i
+	}
+	return 0
 }
 
 type paramTypeInfo struct {
