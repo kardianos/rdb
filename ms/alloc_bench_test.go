@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -128,6 +129,42 @@ func syntheticIntRowStream(rows, nInt int, text string) []byte {
 	binary.Write(&body, binary.LittleEndian, uint16(0)) // final
 	binary.Write(&body, binary.LittleEndian, uint16(0))
 	binary.Write(&body, binary.LittleEndian, uint64(uint64(rows)))
+
+	return buildMultiPacket(packetTabularResult, body.Bytes())
+}
+
+// plpNVarCharStream builds COLMETADATA (int + nvarchar(max)), one row per
+// value with the value's UTF-16 sent in the given PLP chunks, and DONE final.
+func plpNVarCharStream(values ...[][]byte) []byte {
+	var body bytes.Buffer
+	body.WriteByte(byte(tokenColumnMetaData))
+	binary.Write(&body, binary.LittleEndian, uint16(2))
+
+	binary.Write(&body, binary.LittleEndian, uint32(0))
+	body.Write([]byte{0x01, 0x00, byte(typeIntN), 4, 0})
+
+	binary.Write(&body, binary.LittleEndian, uint32(0))
+	body.Write([]byte{0x01, 0x00, byte(typeNVarChar), 0xff, 0xff})
+	body.Write([]byte{0x09, 0x04, 0xD0, 0x00, 0x34, 0})
+
+	for i, chunks := range values {
+		body.Write([]byte{byte(tokenRow), 4})
+		binary.Write(&body, binary.LittleEndian, int32(i))
+		binary.Write(&body, binary.LittleEndian, uint64(len(bytes.Join(chunks, nil))))
+		for _, chunk := range chunks {
+			if len(chunk) == 0 {
+				continue // A zero-length chunk ends the value.
+			}
+			binary.Write(&body, binary.LittleEndian, uint32(len(chunk)))
+			body.Write(chunk)
+		}
+		binary.Write(&body, binary.LittleEndian, uint32(0))
+	}
+
+	body.WriteByte(byte(tokenDone))
+	binary.Write(&body, binary.LittleEndian, uint16(0)) // final
+	binary.Write(&body, binary.LittleEndian, uint16(0))
+	binary.Write(&body, binary.LittleEndian, uint64(len(values)))
 
 	return buildMultiPacket(packetTabularResult, body.Bytes())
 }
@@ -402,6 +439,61 @@ func BenchmarkTokenStreamDecodeRowsPrep(b *testing.B) {
 		if val.name != "hello world row text" {
 			b.Fatalf("name=%q", val.name)
 		}
+	}
+}
+
+// BenchmarkTokenStreamLongNVarChar reads one nvarchar(max) value of 32,000
+// UTF-16 bytes in PLP chunks of an odd size, so every chunk ends inside a
+// code unit.
+func BenchmarkTokenStreamLongNVarChar(b *testing.B) {
+	const chunkSize = 4093
+	list := []struct {
+		Name string
+		Text string
+	}{
+		{Name: "ascii", Text: strings.Repeat("hello world row text", 800)},
+		{Name: "surrogate-heavy", Text: strings.Repeat("😀", 8000)},
+	}
+	ctx := context.Background()
+
+	for _, tc := range list {
+		wire := uconv.Encode.FromString(tc.Text)
+		var chunks [][]byte
+		for len(wire) > chunkSize {
+			chunks = append(chunks, wire[:chunkSize])
+			wire = wire[chunkSize:]
+		}
+		stream := plpNVarCharStream(append(chunks, wire))
+
+		b.Run(tc.Name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				r := bytes.NewReader(stream)
+				pr := NewPacketReader(&deadlineNop{r: r})
+				mr := pr.BeginMessage(ctx, packetTabularResult)
+				val := &discardValuer{}
+				conn := &Connection{pr: pr, mr: mr, val: val}
+
+				for {
+					res, err := conn.getSingleResponse(ctx, mr, true)
+					if err != nil {
+						b.Fatal(err)
+					}
+					switch res.(type) {
+					case MsgEom, MsgFinalDone:
+						goto done
+					case MsgRow:
+						val.RowScanned()
+					}
+				}
+			done:
+				mr.Close()
+				if val.rows != 1 {
+					b.Fatalf("rows=%d want 1", val.rows)
+				}
+			}
+		})
 	}
 }
 

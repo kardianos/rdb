@@ -215,6 +215,34 @@ func TestUtf16LeTo8_ToBuffer_SurrogateAtEnd(t *testing.T) {
 	}
 }
 
+func TestUtf16LeTo8_AppendComplete(t *testing.T) {
+	list := []struct {
+		Name     string
+		In       []byte
+		Want     string
+		WantLeft int
+	}{
+		{Name: "empty", In: []byte{}, Want: "", WantLeft: 0},
+		{Name: "odd byte only", In: []byte{0x41}, Want: "", WantLeft: 1},
+		{Name: "letter", In: []byte{0x41, 0x00}, Want: "A", WantLeft: 0},
+		{Name: "letter then odd byte", In: []byte{0x41, 0x00, 0x42}, Want: "A", WantLeft: 1},
+		{Name: "letter then high", In: []byte{0x41, 0x00, 0x3d, 0xd8}, Want: "A", WantLeft: 2},
+		{Name: "high then odd byte", In: []byte{0x3d, 0xd8, 0x00}, Want: "", WantLeft: 3},
+		{Name: "pair", In: []byte{0x3d, 0xd8, 0x00, 0xde}, Want: "😀", WantLeft: 0},
+		{Name: "pair then odd byte", In: []byte{0x3d, 0xd8, 0x00, 0xde, 0x41}, Want: "😀", WantLeft: 1},
+		{Name: "two highs", In: []byte{0x00, 0xd8, 0x00, 0xd8}, Want: "\uFFFD", WantLeft: 2},
+		{Name: "low at end", In: []byte{0x41, 0x00, 0x00, 0xdc}, Want: "A\uFFFD", WantLeft: 0},
+	}
+	for _, tc := range list {
+		t.Run(tc.Name, func(t *testing.T) {
+			got, left := Decode.AppendComplete([]byte("x"), tc.In)
+			if string(got) != "x"+tc.Want || left != tc.WantLeft {
+				t.Fatalf("got %q, %d; want %q, %d", got, left, "x"+tc.Want, tc.WantLeft)
+			}
+		})
+	}
+}
+
 func TestUtf16LeTo8_Prefix1(t *testing.T) {
 	var dec Utf16LeTo8
 	// Create data: length byte (2 chars = 4 bytes) + "hi" in UTF-16 LE

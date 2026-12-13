@@ -1271,64 +1271,30 @@ func (tds *Connection) decodeNCharUTF8(raw []byte) []byte {
 	return tds.utf8Scratch
 }
 
-// appendPLPNCharUTF8 reads one PLP nvarchar chunk and appends its UTF-8 form to dst.
+// appendPLPNCharUTF8 appends the UTF-8 form of one PLP nvarchar chunk to dst.
 //
-// PLP chunks may split a UTF-16 code unit. The leftover half is kept by value on
-// the connection (ucs2NextByte) so msgBuf reuse in fill() cannot clobber it.
-// Wire views from read() are only used within this call.
-func (tds *Connection) appendPLPNCharUTF8(dst []byte, read uconv.PanicReader, chunkSize int) []byte {
-	carry := 0
-	if tds.ucs2HasNext {
-		carry = 1
-	}
-	// Odd total length (carry + this chunk) ⇒ ends mid code-unit.
-	split := (chunkSize+carry)%2 == 1
-	bb := read(chunkSize)
-
-	if !tds.ucs2HasNext && !split {
-		return uconv.Decode.AppendBytes(dst, bb)
-	}
-
-	var lead byte
-	hasLead := tds.ucs2HasNext
-	if hasLead {
-		lead = tds.ucs2NextByte
-		tds.ucs2HasNext = false
-	}
-
-	body := bb
-	if split {
-		if len(bb) == 0 {
-			// Empty chunk with a pending carry only.
-			if hasLead {
-				tds.ucs2NextByte = lead
-				tds.ucs2HasNext = true
-			}
-			return dst
+// A chunk may end inside a code unit or a surrogate pair. The first held bytes
+// of tail are such an end of the previous chunk; they are decoded with the
+// start of chunk, and the end of chunk takes their place. tail belongs to the
+// caller, not to msgBuf, so fill() cannot clobber it. Returns dst and the new
+// number of held bytes.
+func appendPLPNCharUTF8(dst []byte, chunk []byte, tail *[3]byte, held int) ([]byte, int) {
+	if held > 0 {
+		// At least four bytes of chunk finish the held unit or pair, so the
+		// bytes left out again lie inside chunk.
+		var joined [len(tail) + 4]byte
+		copy(joined[:], tail[:held])
+		taken := copy(joined[held:], chunk)
+		end := held + taken
+		var left int
+		dst, left = uconv.Decode.AppendComplete(dst, joined[:end])
+		if taken == len(chunk) {
+			return dst, copy(tail[:], joined[end-left:end])
 		}
-		tds.ucs2NextByte = bb[len(bb)-1]
-		tds.ucs2HasNext = true
-		body = bb[:len(bb)-1]
+		chunk = chunk[taken-left:]
 	}
-
-	if !hasLead {
-		return uconv.Decode.AppendBytes(dst, body)
-	}
-	// Complete the code unit from the owned lead byte + first body byte,
-	// then decode the rest. Avoids allocating a combined UTF-16 buffer.
-	if len(body) == 0 {
-		tds.ucs2NextByte = lead
-		tds.ucs2HasNext = true
-		return dst
-	}
-	var unit [2]byte
-	unit[0] = lead
-	unit[1] = body[0]
-	dst = uconv.Decode.AppendBytes(dst, unit[:])
-	if len(body) > 1 {
-		dst = uconv.Decode.AppendBytes(dst, body[1:])
-	}
-	return dst
+	dst, left := uconv.Decode.AppendComplete(dst, chunk)
+	return dst, copy(tail[:], chunk[len(chunk)-left:])
 }
 
 // directPrep returns Prep destination for column when the valuer supports
@@ -1402,8 +1368,6 @@ func (tds *Connection) decodePlainValue(read uconv.PanicReader, column *SQLColum
 			return
 		}
 		sizeUnknown := totalSize == textUnknown
-		// Each PLP field starts with no leftover UTF-16 half-unit.
-		tds.ucs2HasNext = false
 
 		// For XML type, collect all chunks and decode BINXML to text XML.
 		if column.code == typeXml {
@@ -1442,22 +1406,24 @@ func (tds *Connection) decodePlainValue(read uconv.PanicReader, column *SQLColum
 		}
 
 		// nvarchar(max) / NChar PLP: stream-decode into one owned UTF-8 buffer and
-		// emit once. Avoids multi-emit chunked valuer assembly and keeps the
-		// UTF-16 half-unit carry by value across msgBuf reuse (Option B).
+		// emit once. Avoids multi-emit chunked valuer assembly.
 		if column.info.NChar {
 			var out []byte
 			if !sizeUnknown && totalSize > 0 && totalSize < uint64(^uint(0)>>1) {
 				// totalSize is UTF-16 wire bytes; ASCII UTF-8 is half that.
 				out = make([]byte, 0, int(totalSize/2))
 			}
+			var tail [3]byte
+			held := 0
 			for {
 				chunkSize := int(binary.LittleEndian.Uint32(read(4)))
 				if chunkSize == 0 {
 					break
 				}
-				out = tds.appendPLPNCharUTF8(out, read, chunkSize)
+				out, held = appendPLPNCharUTF8(out, read(chunkSize), &tail, held)
 			}
-			tds.ucs2HasNext = false
+			// A high surrogate left at the end becomes U+FFFD; an odd byte is dropped.
+			out = uconv.Decode.AppendBytes(out, tail[:held])
 			if out == nil {
 				out = []byte{}
 			}

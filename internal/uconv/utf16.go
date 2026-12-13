@@ -194,6 +194,21 @@ func (code Utf16LeTo8) AppendBytes(dst []byte, s []byte) []byte {
 	return dst[:off+n]
 }
 
+// AppendComplete appends the UTF-8 decoding of UTF-16LE s onto dst, leaving
+// out a trailing odd byte and a trailing high surrogate, which may be
+// completed by the next piece of a value split into pieces. It returns the
+// result and the number of trailing bytes left out, 0 to 3.
+func (code Utf16LeTo8) AppendComplete(dst []byte, s []byte) ([]byte, int) {
+	n := len(s) &^ 1
+	if n >= 2 {
+		r := combineBytesLE(s[n-2], s[n-1])
+		if surr1 <= r && r < surr2 {
+			n -= 2
+		}
+	}
+	return code.AppendBytes(dst, s[:n]), len(s) - n
+}
+
 // decodeUTF16LEInto writes UTF-8 of s into out (must be large enough). Returns bytes written.
 func decodeUTF16LEInto(out []byte, s []byte) int {
 	n := 0
