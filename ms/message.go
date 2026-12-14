@@ -436,6 +436,13 @@ func (tds *PacketWriter) Login(ctx context.Context, config *rdb.Config) error {
 // envPacketSize is the ENVCHANGE type of the packet size.
 const envPacketSize = 4
 
+// Transaction notices, sent in an ENVCHANGE token.
+const (
+	envBeginTran    = 8
+	envCommitTran   = 9
+	envRollbackTran = 10
+)
+
 // parsePacketSizeEnv reads the new value of a packet size ENVCHANGE: a
 // B_VARCHAR holding the size in decimal, followed by the old value.
 func parsePacketSizeEnv(b []byte) (int, error) {

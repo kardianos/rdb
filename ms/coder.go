@@ -13,9 +13,11 @@ import (
 	"math"
 	"math/big"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kardianos/rdb"
 	"github.com/kardianos/rdb/internal/uconv"
@@ -138,31 +140,39 @@ func encodeValue(ctx context.Context, w *PacketWriter, ti paramTypeInfo, param *
 				return nil
 			}
 			if reader, ok := value.(io.Reader); ok {
-				// Size Unknown.
-				var bb = make([]byte, 4000)
+				// Size Unknown: the value goes in chunks of up to len(bb) bytes.
+				bb := make([]byte, 4000)
 				w.WriteUint64(textUnknown)
-				var err error
-				var n int
+				held := 0 // Bytes of a UTF-8 character the last chunk left out.
 				for {
-					n, err = reader.Read(bb)
+					n, more, err := readChunk(reader, bb[held:])
 					if err != nil {
-						if err == io.EOF {
-							break
-						}
 						return err
 					}
-
-					writeBb := bb[:n]
-					if ti.NChar {
-						writeBb = w.UCS2FromBytes(bb[:n])
+					end := held + n
+					send := end
+					if ti.NChar && more {
+						// Convert whole characters: one cut off at the end of
+						// bb goes with the next chunk.
+						send -= incompleteUTF8(bb[:end])
 					}
-					w.WriteUint32(uint32(len(writeBb)))
-					// Use w.Write() to write to buffer and attempt to send.
-					// This should prevent the internal buffer from getting too big.
-					_, err = w.Write(ctx, writeBb)
-					if err != nil {
-						return fmt.Errorf("failed to write internal buffer: %w", err)
+					// A zero-length chunk would end the value.
+					if send > 0 {
+						writeBb := bb[:send]
+						if ti.NChar {
+							writeBb = w.UCS2FromBytes(writeBb)
+						}
+						w.WriteUint32(uint32(len(writeBb)))
+						// Use w.Write() to write to buffer and attempt to send.
+						// This should prevent the internal buffer from getting too big.
+						if _, err := w.Write(ctx, writeBb); err != nil {
+							return fmt.Errorf("failed to write internal buffer: %w", err)
+						}
 					}
+					if !more {
+						break
+					}
+					held = copy(bb, bb[send:end])
 				}
 				// Write end of field.
 				w.WriteUint32(0)
@@ -1053,6 +1063,38 @@ func encodeValue(ctx context.Context, w *PacketWriter, ti paramTypeInfo, param *
 	}
 }
 
+// incompleteUTF8 returns the length of a UTF-8 character cut off at the end
+// of b, 0 to 3.
+func incompleteUTF8(b []byte) int {
+	for i := 1; i < utf8.UTFMax && i <= len(b); i++ {
+		if utf8.RuneStart(b[len(b)-i]) {
+			if utf8.FullRune(b[len(b)-i:]) {
+				return 0
+			}
+			return i
+		}
+	}
+	return 0
+}
+
+// readChunk reads from r until b is full or r ends, and reports whether r may
+// have more. Only io.EOF ends r: any other error, io.ErrUnexpectedEOF
+// included, means the value did not arrive whole.
+func readChunk(r io.Reader, b []byte) (n int, more bool, err error) {
+	for n < len(b) {
+		m, err := r.Read(b[n:])
+		n += m
+		switch err {
+		case nil:
+		case io.EOF:
+			return n, false, nil
+		default:
+			return n, false, err
+		}
+	}
+	return n, true, nil
+}
+
 type paramTypeInfo struct {
 	typeWidth
 	typeInfo
@@ -1271,64 +1313,40 @@ func (tds *Connection) decodeNCharUTF8(raw []byte) []byte {
 	return tds.utf8Scratch
 }
 
-// appendPLPNCharUTF8 reads one PLP nvarchar chunk and appends its UTF-8 form to dst.
-//
-// PLP chunks may split a UTF-16 code unit. The leftover half is kept by value on
-// the connection (ucs2NextByte) so msgBuf reuse in fill() cannot clobber it.
-// Wire views from read() are only used within this call.
-func (tds *Connection) appendPLPNCharUTF8(dst []byte, read uconv.PanicReader, chunkSize int) []byte {
-	carry := 0
-	if tds.ucs2HasNext {
-		carry = 1
-	}
-	// Odd total length (carry + this chunk) ⇒ ends mid code-unit.
-	split := (chunkSize+carry)%2 == 1
-	bb := read(chunkSize)
+// plpScratchKeep is the largest PLP scratch buffer a connection keeps for
+// the next value.
+const plpScratchKeep = 64 << 10
 
-	if !tds.ucs2HasNext && !split {
-		return uconv.Decode.AppendBytes(dst, bb)
-	}
-
-	var lead byte
-	hasLead := tds.ucs2HasNext
-	if hasLead {
-		lead = tds.ucs2NextByte
-		tds.ucs2HasNext = false
-	}
-
-	body := bb
-	if split {
-		if len(bb) == 0 {
-			// Empty chunk with a pending carry only.
-			if hasLead {
-				tds.ucs2NextByte = lead
-				tds.ucs2HasNext = true
-			}
+// readPLP appends the chunks of a PLP value to dst and returns it. total is
+// the size the server declared, or textUnknown.
+func readPLP(read uconv.PanicReader, dst []byte, total uint64) []byte {
+	for {
+		n := int(binary.LittleEndian.Uint32(read(4)))
+		if n == 0 {
 			return dst
 		}
-		tds.ucs2NextByte = bb[len(bb)-1]
-		tds.ucs2HasNext = true
-		body = bb[:len(bb)-1]
+		chunk := read(n)
+		if need := len(dst) + n; need > cap(dst) {
+			// Double the buffer, up to the declared total: a total the
+			// server overstates costs no more than twice the data it sends.
+			c := max(2*cap(dst), need)
+			if total != textUnknown && uint64(c) > total {
+				c = max(int(total), need)
+			}
+			dst = slices.Grow(dst, c-len(dst))
+		}
+		dst = append(dst, chunk...)
 	}
+}
 
-	if !hasLead {
-		return uconv.Decode.AppendBytes(dst, body)
+// readPLPScratch reads a PLP value of the given total size into the
+// connection's scratch buffer. The result is valid until the next call.
+func (tds *Connection) readPLPScratch(read uconv.PanicReader, totalSize uint64) []byte {
+	b := readPLP(read, tds.plpScratch[:0], totalSize)
+	if cap(b) <= plpScratchKeep {
+		tds.plpScratch = b
 	}
-	// Complete the code unit from the owned lead byte + first body byte,
-	// then decode the rest. Avoids allocating a combined UTF-16 buffer.
-	if len(body) == 0 {
-		tds.ucs2NextByte = lead
-		tds.ucs2HasNext = true
-		return dst
-	}
-	var unit [2]byte
-	unit[0] = lead
-	unit[1] = body[0]
-	dst = uconv.Decode.AppendBytes(dst, unit[:])
-	if len(body) > 1 {
-		dst = uconv.Decode.AppendBytes(dst, body[1:])
-	}
-	return dst
+	return b
 }
 
 // directPrep returns Prep destination for column when the valuer supports
@@ -1402,22 +1420,10 @@ func (tds *Connection) decodePlainValue(read uconv.PanicReader, column *SQLColum
 			return
 		}
 		sizeUnknown := totalSize == textUnknown
-		// Each PLP field starts with no leftover UTF-16 half-unit.
-		tds.ucs2HasNext = false
 
 		// For XML type, collect all chunks and decode BINXML to text XML.
 		if column.code == typeXml {
-			var allData []byte
-			for {
-				chunkSize := int(binary.LittleEndian.Uint32(read(4)))
-				if chunkSize == 0 {
-					break
-				}
-				chunk := make([]byte, chunkSize)
-				copy(chunk, read(chunkSize))
-				allData = append(allData, chunk...)
-			}
-
+			allData := tds.readPLPScratch(read, totalSize)
 			if len(allData) == 0 {
 				emit(false, []byte{}, false, false, false)
 				return
@@ -1441,23 +1447,11 @@ func (tds *Connection) decodePlainValue(read uconv.PanicReader, column *SQLColum
 			return
 		}
 
-		// nvarchar(max) / NChar PLP: stream-decode into one owned UTF-8 buffer and
-		// emit once. Avoids multi-emit chunked valuer assembly and keeps the
-		// UTF-16 half-unit carry by value across msgBuf reuse (Option B).
+		// nvarchar(max) / NChar PLP: join the chunks, then decode once into one
+		// owned UTF-8 buffer. A chunk may end anywhere, also inside a code unit
+		// or a surrogate pair, so chunks are not decoded alone.
 		if column.info.NChar {
-			var out []byte
-			if !sizeUnknown && totalSize > 0 && totalSize < uint64(^uint(0)>>1) {
-				// totalSize is UTF-16 wire bytes; ASCII UTF-8 is half that.
-				out = make([]byte, 0, int(totalSize/2))
-			}
-			for {
-				chunkSize := int(binary.LittleEndian.Uint32(read(4)))
-				if chunkSize == 0 {
-					break
-				}
-				out = tds.appendPLPNCharUTF8(out, read, chunkSize)
-			}
-			tds.ucs2HasNext = false
+			out := uconv.Decode.ToBytes(tds.readPLPScratch(read, totalSize))
 			if out == nil {
 				out = []byte{}
 			}

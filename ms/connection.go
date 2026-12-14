@@ -74,15 +74,19 @@ type Connection struct {
 	allHeaderNumberOffset int
 
 	currentTransaction uint64
+	// tranEnd is the first transaction notice to end a transaction since
+	// this connection began one: envCommitTran or envRollbackTran, or 0 while
+	// it is open. A batch may commit or roll back on its own, and an error
+	// may make the server roll back.
+	tranEnd byte
 
 	opened              time.Time
 	defaultResetTimeout time.Duration
 	rollbackTimeout     time.Duration
 
-	// Leftover low/high byte when a UTF-16 code unit is split across PLP chunks.
-	// Stored by value (not a msgBuf view) so the next fill() cannot clobber it.
-	ucs2NextByte byte
-	ucs2HasNext  bool
+	// Holds a PLP value's chunks joined, so msgBuf reuse in fill() cannot
+	// clobber them.
+	plpScratch []byte
 
 	// UTF-8 support state.
 	utf8Negotiated    bool    // Server acknowledged UTF8_SUPPORT in FEATUREEXTACK.
@@ -580,9 +584,9 @@ func (tds *Connection) transaction(ctx context.Context, tran uint16, label strin
 	if tds.mr != nil && !tds.mr.packetEOM {
 		panic("Connection not ready to be re-used yet for transaction.")
 	}
-	// The valuer is still the last query's; ending this request would report
-	// that query's errors again.
-	tds.val = noopValuer{}
+	// The request gets its own valuer: the last query's would report that
+	// query's errors again.
+	tds.val = &tranValuer{}
 
 	if err := tds.readAttentionAck(ctx); err != nil {
 		return err
@@ -662,8 +666,43 @@ func (tds *Connection) transaction(ctx context.Context, tran uint16, label strin
 	if err != nil {
 		return err
 	}
-	return tds.NextQuery(ctx)
+	err = tds.NextQuery(ctx)
+	if tran == tranBegin {
+		tds.tranEnd = 0
+	}
+	return tds.tranResult(tran, label, err)
 }
+
+// Server errors for a transaction request that finds no transaction open.
+const (
+	errNoTransactionToCommit   = 3902 // The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.
+	errNoTransactionToRollback = 3903 // The ROLLBACK TRANSACTION request has no corresponding BEGIN TRANSACTION.
+)
+
+// tranResult is what a transaction request reports for err, the server's
+// answer. The server may end a transaction before the request does: by a
+// commit or rollback in a batch, or by rolling back after an error. A
+// rollback then has nothing left to do. A commit has nothing left to save,
+// and reports how the transaction ended: nil if it was committed.
+func (tds *Connection) tranResult(tran uint16, label string, err error) error {
+	var list rdb.Errors
+	if !errors.As(err, &list) || len(list) != 1 {
+		return err
+	}
+	switch {
+	case tran == tranRollback && label == "" && list[0].Number == errNoTransactionToRollback:
+		return nil
+	case tran == tranCommit && list[0].Number == errNoTransactionToCommit:
+		switch tds.tranEnd {
+		case envCommitTran:
+			return nil
+		case envRollbackTran:
+			return fmt.Errorf("%w: %w", rdb.ErrRolledBack, err)
+		}
+	}
+	return err
+}
+
 func (tds *Connection) Begin(ctx context.Context, iso rdb.IsolationLevel) error {
 	return tds.transaction(ctx, tranBegin, "", iso)
 }
@@ -681,6 +720,25 @@ func (tds *Connection) SavePoint(ctx context.Context, name string) error {
 }
 
 type noopValuer struct {
+}
+
+// tranValuer keeps the errors the server answers a transaction request with.
+type tranValuer struct {
+	noopValuer
+	errs rdb.Errors
+}
+
+func (v *tranValuer) Message(m *rdb.Message) {
+	if m.Type == rdb.SqlError {
+		v.errs = append(v.errs, m)
+	}
+}
+
+func (v *tranValuer) Done() error {
+	if len(v.errs) != 0 {
+		return v.errs
+	}
+	return nil
 }
 
 func (noopValuer) Columns([]*rdb.Column) error { return nil }
@@ -885,6 +943,10 @@ func (tds *Connection) NextQuery(ctx context.Context) (err error) {
 		fmt.Printf("API NextQuery\n")
 		defer fmt.Printf("<API NextQuery\n")
 	}
+	// The rest of the response is read as scan reads it, less the rows: a
+	// later statement's errors and row counts go to the valuer, and a cancel
+	// is reported.
+	cancelled := false
 	run := true
 	for run {
 		var res interface{}
@@ -903,12 +965,24 @@ func (tds *Connection) NextQuery(ctx context.Context) (err error) {
 			tds.done()
 			return err
 		}
-		switch res.(type) {
-		case MsgEom:
-			// END OF (TDS) MESSAGE.
-			return tds.done()
-		case MsgFinalDone:
-			return tds.done()
+		switch v := res.(type) {
+		case *rdb.Message:
+			tds.val.Message(v)
+		case MsgRowCount:
+			tds.val.RowsAffected(v.Count)
+		case MsgCancel:
+			// Sent for a failed statement, after its error. A request this
+			// connection cancelled ends with one too, often with the error
+			// flag and not the attention flag, whose acknowledgment then
+			// comes as a message of its own.
+			cancelled = cancelled || v.IsAttention || v.IsError && tds.attnOwed.Load()
+		case MsgEom, MsgFinalDone:
+			// The valuer's errors outrank a cancel.
+			err = tds.done()
+			if err == nil && cancelled {
+				err = rdb.ErrCancel
+			}
+			return err
 		}
 	}
 	return nil
@@ -1017,6 +1091,12 @@ func (tds *Connection) scan(ctx context.Context) error {
 			}
 			return err
 		case MsgCancel:
+			if v.More && !v.IsAttention && !v.IsServerError {
+				// A statement failed and the response goes on: its error is
+				// in the valuer. Ending the request here would leave the rest
+				// of the response unread.
+				break
+			}
 			err = tds.done()
 
 			if hasCol {
@@ -1505,6 +1585,7 @@ func (tds *Connection) getSingleResponse(ctx context.Context, m *MessageReader, 
 			return MsgFinalDone{}, nil
 		}
 		const (
+			doneMore        = 0x1
 			doneCount       = 0x10
 			doneError       = 0x2
 			doneAttn        = 0x20
@@ -1518,6 +1599,7 @@ func (tds *Connection) getSingleResponse(ctx context.Context, m *MessageReader, 
 				IsAttention:   attn,
 				IsServerError: serr,
 				IsError:       err,
+				More:          msg.StatusCode&doneMore != 0,
 			}, nil
 		}
 		if msg.StatusCode&doneCount != 0 {
@@ -1571,7 +1653,7 @@ func (tds *Connection) getSingleResponse(ctx context.Context, m *MessageReader, 
 		length := int(binary.LittleEndian.Uint16(read(2)) - 1)
 		tokenType := read(1)[0] // Token Type
 		switch tokenType {
-		case 8, 9, 10: // 8: begin, 9: commit, 10: rollback.
+		case envBeginTran, envCommitTran, envRollbackTran:
 			buf := read(length)
 			switch buf[0] {
 			case 0:
@@ -1580,6 +1662,9 @@ func (tds *Connection) getSingleResponse(ctx context.Context, m *MessageReader, 
 				tds.currentTransaction = binary.LittleEndian.Uint64(buf[1:])
 			default:
 				return nil, fmt.Errorf("unknown length: %d", buf[0])
+			}
+			if tokenType != envBeginTran && tds.tranEnd == 0 {
+				tds.tranEnd = tokenType
 			}
 		case 15:
 			// Type 15 doesn't obey the length.

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -636,16 +637,14 @@ func (r *MessageReader) fill(ctx context.Context) error {
 	need := len(remain) + len(next)
 	buf := r.packet.msgBuf
 	if cap(buf) < need {
-		nb := make([]byte, need)
-		copy(nb, remain)
-		copy(nb[len(remain):], next)
-		r.packet.msgBuf = nb
-		r.current = nb
-		return nil
+		// Grow by a share of the size, so a value read across many packets
+		// is not copied again for each one.
+		buf = slices.Grow(buf[:0], need)
 	}
-	// Compact any remaining unread bytes to the front, then append the packet.
+	// Move the unread bytes to the front, unless they are there already,
+	// then append the packet.
 	buf = buf[:need]
-	if len(remain) > 0 {
+	if len(remain) > 0 && &buf[0] != &remain[0] {
 		copy(buf, remain)
 	}
 	copy(buf[len(remain):], next)

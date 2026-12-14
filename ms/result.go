@@ -19,6 +19,7 @@ type MsgCancel struct {
 	IsAttention   bool
 	IsServerError bool
 	IsError       bool
+	More          bool // More of the response follows.
 }
 type MsgRowCount struct {
 	Count uint64

@@ -99,3 +99,8 @@ func (dr DriverNotFound) Error() string {
 var ErrArity = errors.New("result row count does not match desired arity")
 
 var ErrCancel = errors.New("Query Cancelled")
+
+// ErrRolledBack is returned by Commit when the server had already rolled the
+// transaction back, after an error in it or a rollback in its SQL. The work
+// done in the transaction was not saved.
+var ErrRolledBack = errors.New("the server rolled back the transaction")
