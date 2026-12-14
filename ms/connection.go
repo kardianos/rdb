@@ -873,7 +873,12 @@ func (tds *Connection) NextQuery(ctx context.Context) (err error) {
 			tds.done()
 			return err
 		}
-		switch res.(type) {
+		switch v := res.(type) {
+		case *rdb.Message:
+			// The rest of a response can hold a later statement's error.
+			if tds.val != nil {
+				tds.val.Message(v)
+			}
 		case MsgEom:
 			// END OF (TDS) MESSAGE.
 			return tds.done()

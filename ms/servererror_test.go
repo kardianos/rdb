@@ -94,6 +94,7 @@ from
 where
 	c.session_id = @@spid
 ;`
+	const laterSetError = `select v = 1; select w = 1 where 1 = (select 1 union all select 2);`
 
 	list := []struct {
 		Name       string
@@ -107,6 +108,12 @@ where
 		{Name: "error with parameters", Bad: rdb.Command{SQL: `raiserror(@Message, 16, 1);`}},
 		{Name: "error after a result set", Bad: rdb.Command{SQL: `select v = 1; raiserror(N'boom', 16, 1);`}},
 		{Name: "error between result sets", Bad: rdb.Command{SQL: `select v = 1; raiserror(N'boom', 16, 1); select v = 2 union all select 3;`}, NextResult: true},
+
+		// The failing select sends its columns before the error, so the row
+		// loop stops ahead of the error and the rest of the response holds it.
+		{Name: "error in the next result set, zero arity", Bad: rdb.Command{SQL: laterSetError, Arity: rdb.Zero}},
+		{Name: "error in the next result set, rows", Bad: rdb.Command{SQL: laterSetError}},
+		{Name: "error in the next result set, one row", Bad: rdb.Command{SQL: laterSetError, Arity: rdb.OneMust}},
 	}
 	params := func(cmd rdb.Command) []rdb.Param {
 		if cmd.SQL == `raiserror(@Message, 16, 1);` {
@@ -173,6 +180,80 @@ where
 			}
 			if err := tran.Commit(); err != nil {
 				t.Fatalf("commit after the error: %v", err)
+			}
+		})
+	}
+}
+
+// TestScanErrorAfterEmptyResultSet checks that Scan of arity One reports a
+// later statement's error when the first result set has no row, in place of
+// the io.EOF that says there is no row.
+func TestScanErrorAfterEmptyResultSet(t *testing.T) {
+	checkSkip(t)
+	defer assertFreeConns(t)
+	ctx := context.Background()
+
+	list := []struct {
+		Name  string
+		Arity rdb.Arity
+	}{
+		{Name: "one row", Arity: rdb.One},
+		{Name: "must be one row", Arity: rdb.OneMust},
+	}
+	for _, tc := range list {
+		t.Run(tc.Name, func(t *testing.T) {
+			cmd := &rdb.Command{SQL: `select v = 1 where 1 = 0; select w = 1 where 1 = (select 1 union all select 2);`, Arity: tc.Arity}
+			res, err := db.Normal().Query(ctx, cmd)
+			if err != nil {
+				t.Fatalf("query: %v", err)
+			}
+			err = res.Scan()
+			var serverErrors rdb.Errors
+			if !errors.As(err, &serverErrors) {
+				t.Fatalf("Scan returned %v, want the server's error", err)
+			}
+		})
+	}
+}
+
+// TestInfoAfterResultSet checks that an informational message read with the
+// rest of a response reaches Info and is not reported as an error.
+func TestInfoAfterResultSet(t *testing.T) {
+	checkSkip(t)
+	defer assertFreeConns(t)
+	ctx := context.Background()
+
+	list := []struct {
+		Name  string
+		Arity rdb.Arity
+	}{
+		{Name: "zero arity", Arity: rdb.Zero},
+		{Name: "rows", Arity: rdb.Any},
+		{Name: "one row", Arity: rdb.OneMust},
+	}
+	for _, tc := range list {
+		t.Run(tc.Name, func(t *testing.T) {
+			cmd := &rdb.Command{SQL: `select v = 1; select w = 2; print N'after'; raiserror(N'ten', 10, 1);`, Arity: tc.Arity}
+			res, err := db.Normal().Query(ctx, cmd)
+			if err != nil {
+				t.Fatalf("query: %v", err)
+			}
+			switch tc.Arity {
+			case rdb.Any:
+				if res.Next() {
+					err = res.Scan()
+				}
+			case rdb.OneMust:
+				err = res.Scan()
+			}
+			if cerr := res.Close(); err == nil {
+				err = cerr
+			}
+			if err != nil {
+				t.Fatalf("informational messages reported as an error: %v", err)
+			}
+			if got := len(res.Info()); got != 2 {
+				t.Fatalf("Info has %d messages, want 2", got)
 			}
 		})
 	}

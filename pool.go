@@ -270,7 +270,7 @@ func (cp *ConnPool) query(ctx context.Context, keepOnClose bool, conn DriverConn
 		// connection is reused. Any other error (network, protocol, cancel, a
 		// fatal server error) may leave the stream mid-message, so the
 		// connection is closed.
-		if serverError(err) && drained(conn.NextQuery(ctx)) && conn.Status() == StatusReady {
+		if keepConn(ctx, conn, err) {
 			if !keepOnClose {
 				cp.releaseConn(ctx, conn, false)
 			}
@@ -280,6 +280,13 @@ func (cp *ConnPool) query(ctx context.Context, keepOnClose bool, conn DriverConn
 	}
 
 	return res, err
+}
+
+// keepConn reads the rest of the response and reports whether conn is still
+// sound after err ended its query: err holds only the server's errors and the
+// read reached the end of the response.
+func keepConn(ctx context.Context, conn DriverConn, err error) bool {
+	return serverError(err) && drained(conn.NextQuery(ctx)) && conn.Status() == StatusReady
 }
 
 // drained reports whether reading the rest of a response left the connection

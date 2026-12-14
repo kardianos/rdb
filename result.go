@@ -6,6 +6,7 @@ package rdb
 
 import (
 	"context"
+	"io"
 	"sync"
 	"time"
 )
@@ -68,7 +69,7 @@ func (r *Result) close(explicit bool) error {
 	}
 
 	err = r.conn.NextQuery(r.ctx)
-	if err != nil {
+	if err != nil && !keepConn(r.ctx, r.conn, err) {
 		r.cp.releaseConn(r.ctx, r.conn, true)
 		return err
 	}
@@ -218,20 +219,16 @@ func (r *Result) Scan(values ...interface{}) error {
 
 	if r.val.cmd.Arity&One != 0 {
 		r.val.eof = true
-		if r.val.rowCount == 1 {
-			serr := r.conn.NextQuery(r.ctx)
-			if err == nil {
-				err = serr
-			}
-		}
 		if err == nil && r.val.cmd.Arity&ArityMust != 0 && r.val.rowCount > 1 {
 			err = ErrArity
 		}
 	}
 
 	if r.val.eof {
+		// Close reads the rest of the response. A later statement's error
+		// outranks the io.EOF of an empty first result set.
 		cerr := r.close(false)
-		if err == nil {
+		if err == nil || (err == io.EOF && cerr != nil) {
 			err = cerr
 		}
 	}

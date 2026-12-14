@@ -101,6 +101,8 @@ type DriverConn interface {
 	NextResult(ctx context.Context) (more bool, err error)
 
 	// NextQuery stops the active query and gets the connection for the next one.
+	// The messages in the rest of the response go to the valuer, so the error
+	// it returns can hold a later statement's error.
 	NextQuery(ctx context.Context) (err error)
 
 	// The isolation level is set by the command.
